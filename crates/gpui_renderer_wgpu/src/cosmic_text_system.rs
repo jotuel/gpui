@@ -92,6 +92,9 @@ struct CosmicTextSystemState {
     /// Caches the `FontId`s associated with a specific family to avoid iterating the font database
     /// for every font face in a family.
     font_ids_by_family_cache: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
+    /// Known color emoji fonts available in `font_system`, in preference order.
+    /// `None` until first queried; cleared when `add_fonts` adds new faces.
+    color_emoji_fonts: Option<Arc<[(FontId, SharedString)]>>,
     system_font_fallback: String,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
 }
@@ -250,6 +253,7 @@ impl CosmicTextSystem {
             loaded_font_ids_by_key: FxHashMap::default(),
             font_ids_by_cosmic_id: FxHashMap::default(),
             font_ids_by_family_cache: FxHashMap::default(),
+            color_emoji_fonts: None,
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
         }))
@@ -271,6 +275,7 @@ impl CosmicTextSystem {
             loaded_font_ids_by_key: FxHashMap::default(),
             font_ids_by_cosmic_id: FxHashMap::default(),
             font_ids_by_family_cache: FxHashMap::default(),
+            color_emoji_fonts: None,
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
         }))
@@ -529,6 +534,41 @@ impl CosmicTextSystemState {
             .map(|face| face.font.id())
             .collect();
 
+        let mut utf8 = [0; 4];
+        let character_str = character.encode_utf8(&mut utf8);
+        if is_emoji_grapheme(character_str) {
+            for &(fallback_id, ref family) in &*properties.fallback_chain {
+                let loaded = self.loaded_font(fallback_id);
+                let face_id = loaded.font.id();
+                if excluded_faces.contains(&face_id)
+                    || !charmap_covers_in_color(&self.loaded_fonts, fallback_id, character)
+                {
+                    continue;
+                }
+                let weight = self
+                    .fallback_attributes(&properties, fallback_id, family)
+                    .weight;
+                if loaded.weight == weight {
+                    return Some(fallback_id);
+                }
+                if let std::result::Result::Ok(fallback_id) =
+                    self.font_id_for_cosmic_id(face_id, weight)
+                {
+                    return Some(fallback_id);
+                }
+            }
+
+            let color_emoji_fonts = self.color_emoji_fonts();
+            for &(emoji_id, _) in &*color_emoji_fonts {
+                let face_id = self.loaded_font(emoji_id).font.id();
+                if !excluded_faces.contains(&face_id)
+                    && charmap_covers(&self.loaded_fonts, emoji_id, character)
+                {
+                    return Some(emoji_id);
+                }
+            }
+        }
+
         for &(fallback_id, ref family) in &*properties.fallback_chain {
             let loaded = self.loaded_font(fallback_id);
             let face_id = loaded.font.id();
@@ -557,13 +597,12 @@ impl CosmicTextSystemState {
             Script::Common | Script::Inherited | Script::Latin | Script::Unknown => None,
             script => Some(script),
         };
-        let mut utf8 = [0; 4];
         let mut candidates = FontFallbackIter::new(
             &mut self.font_system,
             &matches,
             &default_families,
             scripts.as_slice(),
-            character.encode_utf8(&mut utf8),
+            character_str,
             attrs.weight,
         );
         let candidate = candidates.find(|font| {
@@ -595,11 +634,63 @@ impl CosmicTextSystemState {
     #[profiling::function]
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.font_ids_by_family_cache.clear();
+        self.color_emoji_fonts = None;
         let db = self.font_system.db_mut();
         for bytes in fonts {
             db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(bytes)));
         }
         Ok(())
+    }
+
+    fn color_emoji_fonts(&mut self) -> Arc<[(FontId, SharedString)]> {
+        if let Some(fonts) = &self.color_emoji_fonts {
+            return Arc::clone(fonts);
+        }
+
+        let mut candidates: SmallVec<
+            [(cosmic_text::fontdb::ID, cosmic_text::Weight, SharedString); 4],
+        > = SmallVec::new();
+        {
+            let db = self.font_system.db();
+            for &family_name in KNOWN_COLOR_EMOJI_FONTS {
+                for face in db
+                    .faces()
+                    .filter(|face| face.families.iter().any(|(name, _)| name == family_name))
+                {
+                    if !candidates.iter().any(|(id, _, _)| *id == face.id) {
+                        candidates.push((face.id, face.weight, SharedString::from(family_name)));
+                    }
+                }
+            }
+        }
+
+        let fonts: Arc<[(FontId, SharedString)]> = candidates
+            .into_iter()
+            .filter_map(|(face_id, weight, family_name)| {
+                self.font_id_for_cosmic_id(face_id, weight)
+                    .ok()
+                    .map(|font_id| (font_id, family_name))
+            })
+            .collect();
+        self.color_emoji_fonts = Some(Arc::clone(&fonts));
+        fonts
+    }
+
+    fn color_emoji_attributes<'a>(&self, font_id: FontId, family_name: &'a str) -> Attrs<'a> {
+        let loaded = self.loaded_font(font_id);
+        let (stretch, style) = self
+            .font_system
+            .db()
+            .face(loaded.font.id())
+            .map_or((Stretch::Normal, Style::Normal), |face| {
+                (face.stretch, face.style)
+            });
+        Attrs::new()
+            .metadata(font_id.0)
+            .family(Family::Name(family_name))
+            .stretch(stretch)
+            .style(style)
+            .weight(loaded.weight)
     }
 
     #[profiling::function]
@@ -1195,6 +1286,16 @@ impl CosmicTextSystemState {
                 continue;
             };
 
+            let run_text = &text[offs..run_end];
+            let color_emoji_fonts = if run_text.is_ascii() {
+                None
+            } else {
+                let fonts = self.color_emoji_fonts();
+                (!fonts.is_empty()).then_some(fonts)
+            };
+            let color_emoji_slice: &[(FontId, SharedString)] =
+                color_emoji_fonts.as_deref().unwrap_or(&[]);
+
             let primary_attrs = properties.attributes(run.font_id, &properties.primary_family_name);
             let fallback_attrs: SmallVec<[Attrs<'_>; 4]> = properties
                 .fallback_chain
@@ -1203,33 +1304,42 @@ impl CosmicTextSystemState {
                     self.fallback_attributes(&properties, *font_id, family_name)
                 })
                 .collect();
+            let emoji_attrs: SmallVec<[Attrs<'_>; 2]> = color_emoji_slice
+                .iter()
+                .map(|(font_id, family_name)| self.color_emoji_attributes(*font_id, family_name))
+                .collect();
 
-            let spans = if properties.fallback_chain.is_empty() {
+            let spans = if properties.fallback_chain.is_empty() && color_emoji_slice.is_empty() {
                 let mut spans = SmallVec::<[RunSpan; 4]>::new();
                 spans.push(RunSpan {
                     start: offs,
                     end: run_end,
-                    slot: None,
+                    slot: RunSpanSlot::Primary,
                     font_id: run.font_id,
                 });
                 spans
             } else {
                 let loaded_fonts = &self.loaded_fonts;
                 let covers = |id: FontId, ch: char| charmap_covers(loaded_fonts, id, ch);
+                let covers_in_color =
+                    |id: FontId, ch: char| charmap_covers_in_color(loaded_fonts, id, ch);
                 compute_run_spans(
                     text,
                     offs,
                     run.len,
                     run.font_id,
                     &properties.fallback_chain,
+                    color_emoji_slice,
                     &covers,
+                    &covers_in_color,
                 )
             };
 
             for span in spans {
                 let attrs = match span.slot {
-                    None => &primary_attrs,
-                    Some(ix) => &fallback_attrs[ix],
+                    RunSpanSlot::Primary => &primary_attrs,
+                    RunSpanSlot::UserFallback(ix) => &fallback_attrs[ix],
+                    RunSpanSlot::ColorEmoji(ix) => &emoji_attrs[ix],
                 };
                 attrs_list.add_span(span.start..span.end, attrs);
             }
@@ -1498,13 +1608,65 @@ fn find_best_match(
     Ok(best_index)
 }
 
-/// one contiguous slice of a `FontRun` that maps to a single slot. `slot` is
-/// `None` for the primary font and `Some(ix)` for `fallback_chain[ix]`.
+/// Known color emoji font families, in preference order for the current platform.
+const KNOWN_COLOR_EMOJI_FONTS: &[&str] = &[
+    #[cfg(target_os = "macos")]
+    "Apple Color Emoji",
+    #[cfg(target_os = "windows")]
+    "Segoe UI Emoji",
+    "Noto Color Emoji",
+    #[cfg(not(target_os = "macos"))]
+    "Apple Color Emoji",
+    #[cfg(not(target_os = "windows"))]
+    "Segoe UI Emoji",
+    "Twemoji Mozilla",
+    "Twitter Color Emoji",
+    "Twemoji",
+    "JoyPixels",
+    "EmojiOne Color",
+    "OpenMoji",
+    "Blobmoji",
+    "Samsung Color Emoji",
+];
+
+/// Returns whether `grapheme` is an emoji that should prefer a color emoji font
+/// over a monochrome glyph.
+///
+/// Default text-presentation symbols (such as `⚠` U+26A0 or `©` U+00A9) return
+/// `false` unless paired with VS16 (`U+FE0F`), while default emoji-presentation
+/// characters (such as `✅` U+2705 and `❌` U+274C), ZWJ sequences, and keycap
+/// sequences return `true`. Explicit VS15 (`U+FE0E`) text presentation returns
+/// `false`.
+fn is_emoji_grapheme(grapheme: &str) -> bool {
+    if grapheme.is_ascii() {
+        return false;
+    }
+    if let Some(emoji) = emojis::get(grapheme) {
+        return emoji.as_str() == grapheme
+            || grapheme.contains('\u{fe0f}')
+            || grapheme.contains('\u{200d}')
+            || grapheme.contains('\u{20e3}');
+    }
+    if let Some(stripped) = grapheme.strip_suffix('\u{fe0f}') {
+        return emojis::get(stripped).is_some();
+    }
+    false
+}
+
+/// Which font list a [`RunSpan`] draws from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunSpanSlot {
+    Primary,
+    UserFallback(usize),
+    ColorEmoji(usize),
+}
+
+/// one contiguous slice of a `FontRun` that maps to a single slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RunSpan {
     start: usize,
     end: usize,
-    slot: Option<usize>,
+    slot: RunSpanSlot,
     font_id: FontId,
 }
 
@@ -1517,30 +1679,39 @@ fn compute_run_spans(
     run_len: usize,
     primary: FontId,
     fallback_chain: &[(FontId, SharedString)],
+    color_emoji_fonts: &[(FontId, SharedString)],
     covers: &impl Fn(FontId, char) -> bool,
+    covers_in_color: &impl Fn(FontId, char) -> bool,
 ) -> SmallVec<[RunSpan; 4]> {
     let mut spans = SmallVec::new();
     let run_end = run_offset + run_len;
     if run_end <= run_offset {
         return spans;
     }
-    if fallback_chain.is_empty() {
+    if fallback_chain.is_empty() && color_emoji_fonts.is_empty() {
         spans.push(RunSpan {
             start: run_offset,
             end: run_end,
-            slot: None,
+            slot: RunSpanSlot::Primary,
             font_id: primary,
         });
         return spans;
     }
     let run_text = &text[run_offset..run_end];
     let mut span_start = run_offset;
-    let mut span_slot: Option<usize> = None;
+    let mut span_slot = RunSpanSlot::Primary;
     let mut span_font_id = primary;
     for (grapheme_idx, grapheme) in run_text.grapheme_indices(true) {
         let abs = run_offset + grapheme_idx;
-        let ch = grapheme.chars().next().unwrap_or('\0');
-        let next_slot = pick_covering_slot(ch, span_slot, primary, fallback_chain, covers);
+        let next_slot = pick_covering_slot(
+            grapheme,
+            span_slot,
+            primary,
+            fallback_chain,
+            color_emoji_fonts,
+            covers,
+            covers_in_color,
+        );
         if next_slot == span_slot {
             continue;
         }
@@ -1554,7 +1725,7 @@ fn compute_run_spans(
         }
         span_start = abs;
         span_slot = next_slot;
-        span_font_id = slot_font_id(next_slot, primary, fallback_chain);
+        span_font_id = slot_font_id(next_slot, primary, fallback_chain, color_emoji_fonts);
     }
     if span_start < run_end {
         spans.push(RunSpan {
@@ -1568,34 +1739,64 @@ fn compute_run_spans(
 }
 
 fn slot_font_id(
-    slot: Option<usize>,
+    slot: RunSpanSlot,
     primary: FontId,
     fallback_chain: &[(FontId, SharedString)],
+    color_emoji_fonts: &[(FontId, SharedString)],
 ) -> FontId {
     match slot {
-        None => primary,
-        Some(ix) => fallback_chain[ix].0,
+        RunSpanSlot::Primary => primary,
+        RunSpanSlot::UserFallback(ix) => fallback_chain[ix].0,
+        RunSpanSlot::ColorEmoji(ix) => color_emoji_fonts[ix].0,
     }
 }
 
 fn pick_covering_slot(
-    ch: char,
-    current: Option<usize>,
+    grapheme: &str,
+    current: RunSpanSlot,
     primary: FontId,
     fallback_chain: &[(FontId, SharedString)],
+    color_emoji_fonts: &[(FontId, SharedString)],
     covers: &impl Fn(FontId, char) -> bool,
-) -> Option<usize> {
-    if covers(primary, ch) {
-        return None;
+    covers_in_color: &impl Fn(FontId, char) -> bool,
+) -> RunSpanSlot {
+    let ch = grapheme.chars().next().unwrap_or('\0');
+    if is_emoji_grapheme(grapheme) {
+        let is_known_emoji_font = |id: FontId| {
+            color_emoji_fonts
+                .iter()
+                .any(|(emoji_id, _)| *emoji_id == id)
+        };
+        if covers_in_color(primary, ch) || (is_known_emoji_font(primary) && covers(primary, ch)) {
+            return RunSpanSlot::Primary;
+        }
+        if let Some(ix) = fallback_chain.iter().position(|(fb_id, _)| {
+            covers_in_color(*fb_id, ch) || (is_known_emoji_font(*fb_id) && covers(*fb_id, ch))
+        }) {
+            return RunSpanSlot::UserFallback(ix);
+        }
+        if let Some(ix) = color_emoji_fonts
+            .iter()
+            .position(|(emoji_id, _)| covers(*emoji_id, ch))
+        {
+            return RunSpanSlot::ColorEmoji(ix);
+        }
     }
-    let current_id = slot_font_id(current, primary, fallback_chain);
-    if covers(current_id, ch) {
+
+    if covers(primary, ch) {
+        return RunSpanSlot::Primary;
+    }
+    let covers_as_text = |id: FontId| covers(id, ch) && !covers_in_color(id, ch);
+    if let RunSpanSlot::UserFallback(ix) = current
+        && covers_as_text(fallback_chain[ix].0)
+    {
         return current;
     }
 
     fallback_chain
         .iter()
-        .position(|(fb_id, _)| covers(*fb_id, ch))
+        .position(|(fb_id, _)| covers_as_text(*fb_id))
+        .map_or(RunSpanSlot::Primary, RunSpanSlot::UserFallback)
 }
 
 fn charmap_covers(loaded_fonts: &[LoadedFont], id: FontId, ch: char) -> bool {
@@ -1604,6 +1805,15 @@ fn charmap_covers(loaded_fonts: &[LoadedFont], id: FontId, ch: char) -> bool {
         .is_some_and(|LoadedFont { font, charmap, .. }| {
             charmap.is_some_and(|charmap| charmap.map(font, ch).is_some())
         })
+}
+
+fn charmap_covers_in_color(loaded_fonts: &[LoadedFont], id: FontId, ch: char) -> bool {
+    loaded_fonts.get(id.0).is_some_and(|loaded| {
+        loaded
+            .charmap
+            .and_then(|charmap| charmap.map(&loaded.font, ch))
+            .is_some_and(|glyph_id| loaded.face_info.is_color_glyph(glyph_id))
+    })
 }
 
 fn cosmic_font_features(features: &FontFeatures) -> CosmicFontFeatures {
@@ -1803,7 +2013,7 @@ mod tests {
             .collect()
     }
 
-    fn span(start: usize, end: usize, slot: Option<usize>, font_id: FontId) -> RunSpan {
+    fn span(start: usize, end: usize, slot: RunSpanSlot, font_id: FontId) -> RunSpan {
         RunSpan {
             start,
             end,
@@ -2282,9 +2492,18 @@ mod tests {
         let primary = fid(0);
         let fb = chain(&[1, 2]);
         let covers = |id: FontId, _: char| id == fid(0) || id == fid(1);
+        let no_color = |_: FontId, _: char| false;
         assert_eq!(
-            pick_covering_slot('a', Some(0), primary, &fb, &covers),
-            None
+            pick_covering_slot(
+                "a",
+                RunSpanSlot::UserFallback(0),
+                primary,
+                &fb,
+                &[],
+                &covers,
+                &no_color
+            ),
+            RunSpanSlot::Primary
         );
     }
 
@@ -2293,7 +2512,19 @@ mod tests {
         let primary = fid(0);
         let fb = chain(&[1]);
         let covers = |_: FontId, _: char| true;
-        assert_eq!(pick_covering_slot('a', None, primary, &fb, &covers), None);
+        let no_color = |_: FontId, _: char| false;
+        assert_eq!(
+            pick_covering_slot(
+                "a",
+                RunSpanSlot::Primary,
+                primary,
+                &fb,
+                &[],
+                &covers,
+                &no_color
+            ),
+            RunSpanSlot::Primary
+        );
     }
 
     #[test]
@@ -2302,9 +2533,18 @@ mod tests {
         let fb = chain(&[1, 2, 3]);
         // only fallback 2 at index 1 covers.
         let covers = |id: FontId, _: char| id == fid(2);
+        let no_color = |_: FontId, _: char| false;
         assert_eq!(
-            pick_covering_slot('字', None, primary, &fb, &covers),
-            Some(1)
+            pick_covering_slot(
+                "字",
+                RunSpanSlot::Primary,
+                primary,
+                &fb,
+                &[],
+                &covers,
+                &no_color
+            ),
+            RunSpanSlot::UserFallback(1)
         );
     }
 
@@ -2313,11 +2553,20 @@ mod tests {
         let primary = fid(0);
         let fb = chain(&[1, 2]);
         let covers = |_: FontId, _: char| false;
-        // nothing covers. return `None` so the `cosmic-text` built in script
+        let no_color = |_: FontId, _: char| false;
+        // nothing covers. return `Primary` so the `cosmic-text` built in script
         // fallback can take over during shaping.
         assert_eq!(
-            pick_covering_slot('\u{1F600}', Some(1), primary, &fb, &covers),
-            None
+            pick_covering_slot(
+                "\u{1F600}",
+                RunSpanSlot::UserFallback(1),
+                primary,
+                &fb,
+                &[],
+                &covers,
+                &no_color
+            ),
+            RunSpanSlot::Primary
         );
     }
 
@@ -2326,16 +2575,42 @@ mod tests {
         let primary = fid(0);
         let fb: SmallVec<[(FontId, SharedString); 4]> = SmallVec::new();
         let covers = |_: FontId, _: char| false;
-        assert_eq!(pick_covering_slot('a', None, primary, &fb, &covers), None);
+        let no_color = |_: FontId, _: char| false;
+        assert_eq!(
+            pick_covering_slot(
+                "a",
+                RunSpanSlot::Primary,
+                primary,
+                &fb,
+                &[],
+                &covers,
+                &no_color
+            ),
+            RunSpanSlot::Primary
+        );
     }
 
     #[test]
     fn slot_font_id_resolution() {
         let primary = fid(7);
         let fb = chain(&[10, 20]);
-        assert_eq!(slot_font_id(None, primary, &fb), fid(7));
-        assert_eq!(slot_font_id(Some(0), primary, &fb), fid(10));
-        assert_eq!(slot_font_id(Some(1), primary, &fb), fid(20));
+        let emoji = chain(&[30]);
+        assert_eq!(
+            slot_font_id(RunSpanSlot::Primary, primary, &fb, &emoji),
+            fid(7)
+        );
+        assert_eq!(
+            slot_font_id(RunSpanSlot::UserFallback(0), primary, &fb, &emoji),
+            fid(10)
+        );
+        assert_eq!(
+            slot_font_id(RunSpanSlot::UserFallback(1), primary, &fb, &emoji),
+            fid(20)
+        );
+        assert_eq!(
+            slot_font_id(RunSpanSlot::ColorEmoji(0), primary, &fb, &emoji),
+            fid(30)
+        );
     }
 
     #[test]
@@ -2343,9 +2618,13 @@ mod tests {
         let primary = fid(0);
         let fb: SmallVec<[(FontId, SharedString); 4]> = SmallVec::new();
         let covers = |_: FontId, _: char| false;
+        let no_color = |_: FontId, _: char| false;
         let text = "hello";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
-        assert_eq!(spans.as_slice(), &[span(0, text.len(), None, primary)]);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &[], &covers, &no_color);
+        assert_eq!(
+            spans.as_slice(),
+            &[span(0, text.len(), RunSpanSlot::Primary, primary)]
+        );
     }
 
     #[test]
@@ -2360,15 +2639,16 @@ mod tests {
                 !ch.is_ascii()
             }
         };
+        let no_color = |_: FontId, _: char| false;
         let text = "a字b";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &[], &covers, &no_color);
         // '字' is 3 bytes so split is at 1 then 4.
         assert_eq!(
             spans.as_slice(),
             &[
-                span(0, 1, None, primary),
-                span(1, 4, Some(0), fid(1)),
-                span(4, 5, None, primary),
+                span(0, 1, RunSpanSlot::Primary, primary),
+                span(1, 4, RunSpanSlot::UserFallback(0), fid(1)),
+                span(4, 5, RunSpanSlot::Primary, primary),
             ]
         );
     }
@@ -2384,14 +2664,27 @@ mod tests {
                 !ch.is_ascii()
             }
         };
+        let no_color = |_: FontId, _: char| false;
         // outer text has a prefix that is not part of this run.
         let text = "xx字y";
         let run_offset = 2;
         let run_len = text.len() - run_offset;
-        let spans = compute_run_spans(text, run_offset, run_len, primary, &fb, &covers);
+        let spans = compute_run_spans(
+            text,
+            run_offset,
+            run_len,
+            primary,
+            &fb,
+            &[],
+            &covers,
+            &no_color,
+        );
         assert_eq!(
             spans.as_slice(),
-            &[span(2, 5, Some(0), fid(1)), span(5, 6, None, primary)]
+            &[
+                span(2, 5, RunSpanSlot::UserFallback(0), fid(1)),
+                span(5, 6, RunSpanSlot::Primary, primary),
+            ]
         );
     }
 
@@ -2409,10 +2702,14 @@ mod tests {
                 ch == '\u{0905}'
             }
         };
+        let no_color = |_: FontId, _: char| false;
         // \u{0905} devanagari short a + \u{0902} candrabindu mark.
         let text = "\u{0905}\u{0902}";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
-        assert_eq!(spans.as_slice(), &[span(0, text.len(), Some(0), fid(1))]);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &[], &covers, &no_color);
+        assert_eq!(
+            spans.as_slice(),
+            &[span(0, text.len(), RunSpanSlot::UserFallback(0), fid(1))]
+        );
     }
 
     #[test]
@@ -2421,10 +2718,14 @@ mod tests {
         let fb = chain(&[1]);
         // only fallback covers the emoji codepoints. zwj must not split.
         let covers = |id: FontId, ch: char| id == fid(1) && ch != '\u{200D}';
+        let no_color = |_: FontId, _: char| false;
         // family zwj sequence woman zwj girl.
         let text = "\u{1F469}\u{200D}\u{1F467}";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
-        assert_eq!(spans.as_slice(), &[span(0, text.len(), Some(0), fid(1))]);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &[], &covers, &no_color);
+        assert_eq!(
+            spans.as_slice(),
+            &[span(0, text.len(), RunSpanSlot::UserFallback(0), fid(1))]
+        );
     }
 
     #[test]
@@ -2438,9 +2739,13 @@ mod tests {
                 !ch.is_ascii()
             }
         };
+        let no_color = |_: FontId, _: char| false;
         let text = "字字字";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
-        assert_eq!(spans.as_slice(), &[span(0, text.len(), Some(0), fid(1))]);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &[], &covers, &no_color);
+        assert_eq!(
+            spans.as_slice(),
+            &[span(0, text.len(), RunSpanSlot::UserFallback(0), fid(1))]
+        );
     }
 
     #[test]
@@ -2448,7 +2753,526 @@ mod tests {
         let primary = fid(0);
         let fb = chain(&[1]);
         let covers = |_: FontId, _: char| true;
-        let spans = compute_run_spans("anything", 3, 0, primary, &fb, &covers);
+        let no_color = |_: FontId, _: char| false;
+        let spans = compute_run_spans("anything", 3, 0, primary, &fb, &[], &covers, &no_color);
         assert!(spans.is_empty());
+    }
+
+    /// Builds a minimal valid TrueType font for tests, with a format-12 Unicode
+    /// `cmap` covering `codepoints`, and optional COLRv0/CPAL color layers on
+    /// every mapped glyph.
+    fn build_test_ttf(family: &str, codepoints: &[u32], color: bool) -> Vec<u8> {
+        // Glyph 0: .notdef, Glyph 1: mapped glyph, Glyph 2 (if color): layer0
+        let num_glyphs: u16 = if color { 3 } else { 2 };
+        let upem: u16 = 1000;
+        let advance: u16 = if color { 1200 } else { 600 };
+
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+
+        // head (54 bytes)
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes()); // major/minor
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes()); // magic
+        head[18..20].copy_from_slice(&upem.to_be_bytes());
+        head[36..38].copy_from_slice(&0i16.to_be_bytes()); // xMin
+        head[38..40].copy_from_slice(&(-200i16).to_be_bytes()); // yMin
+        head[40..42].copy_from_slice(&(advance as i16).to_be_bytes()); // xMax
+        head[42..44].copy_from_slice(&800i16.to_be_bytes()); // yMax
+        head[50..52].copy_from_slice(&1i16.to_be_bytes()); // indexToLocFormat = long (Offset32)
+        tables.push((*b"head", head));
+
+        // hhea (36 bytes)
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes()); // ascent
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes()); // descent
+        hhea[10..12].copy_from_slice(&advance.to_be_bytes()); // advanceWidthMax
+        hhea[34..36].copy_from_slice(&num_glyphs.to_be_bytes()); // numberOfHMetrics
+        tables.push((*b"hhea", hhea));
+
+        // maxp (6 bytes, v0.5 or 32 bytes v1.0 for TrueType)
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+        maxp[6..8].copy_from_slice(&4u16.to_be_bytes()); // maxPoints
+        maxp[8..10].copy_from_slice(&1u16.to_be_bytes()); // maxContours
+        tables.push((*b"maxp", maxp));
+
+        // OS/2 (78 bytes, version 1)
+        let mut os2 = vec![0u8; 78];
+        os2[0..2].copy_from_slice(&1u16.to_be_bytes()); // version
+        os2[2..4].copy_from_slice(&(advance as i16).to_be_bytes()); // xAvgCharWidth
+        os2[4..6].copy_from_slice(&400u16.to_be_bytes()); // usWeightClass
+        os2[6..8].copy_from_slice(&5u16.to_be_bytes()); // usWidthClass
+        os2[62..64].copy_from_slice(&0x0040u16.to_be_bytes()); // fsSelection = REGULAR
+        os2[64..66].copy_from_slice(&0x0020u16.to_be_bytes()); // usFirstCharIndex
+        os2[66..68].copy_from_slice(&0xFFFFu16.to_be_bytes()); // usLastCharIndex
+        os2[68..70].copy_from_slice(&800i16.to_be_bytes()); // sTypoAscender
+        os2[70..72].copy_from_slice(&(-200i16).to_be_bytes()); // sTypoDescender
+        os2[74..76].copy_from_slice(&800u16.to_be_bytes()); // usWinAscent
+        os2[76..78].copy_from_slice(&200u16.to_be_bytes()); // usWinDescent
+        tables.push((*b"OS/2", os2));
+
+        // hmtx
+        let mut hmtx = Vec::with_capacity(usize::from(num_glyphs) * 4);
+        for _ in 0..num_glyphs {
+            hmtx.extend_from_slice(&advance.to_be_bytes());
+            hmtx.extend_from_slice(&0i16.to_be_bytes());
+        }
+        tables.push((*b"hmtx", hmtx));
+
+        // post (format 3.0, 32 bytes)
+        let mut post = vec![0u8; 32];
+        post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+        tables.push((*b"post", post));
+
+        // glyf + loca: empty glyphs are valid and sufficient for shaping/metrics
+        let glyf = vec![0u8; 4];
+        let loca = vec![0u8; (usize::from(num_glyphs) + 1) * 4];
+        tables.push((*b"glyf", glyf));
+        tables.push((*b"loca", loca));
+
+        // cmap (format 12, platform 3 encoding 10 = Windows Unicode full repertoire)
+        let mut sorted_cps = codepoints.to_vec();
+        sorted_cps.sort_unstable();
+        sorted_cps.dedup();
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+        cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
+        cmap.extend_from_slice(&3u16.to_be_bytes()); // platformID = Windows
+        cmap.extend_from_slice(&10u16.to_be_bytes()); // encodingID = Unicode full
+        cmap.extend_from_slice(&12u32.to_be_bytes()); // subtable offset
+        let subtable_len = 16 + (sorted_cps.len() as u32) * 12;
+        cmap.extend_from_slice(&12u16.to_be_bytes()); // format 12
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // reserved
+        cmap.extend_from_slice(&subtable_len.to_be_bytes());
+        cmap.extend_from_slice(&0u32.to_be_bytes()); // language
+        cmap.extend_from_slice(&(sorted_cps.len() as u32).to_be_bytes()); // numGroups
+        for cp in sorted_cps {
+            cmap.extend_from_slice(&cp.to_be_bytes()); // startCharCode
+            cmap.extend_from_slice(&cp.to_be_bytes()); // endCharCode
+            cmap.extend_from_slice(&1u32.to_be_bytes()); // startGlyphID = 1
+        }
+        tables.push((*b"cmap", cmap));
+
+        // name (platform 3, encoding 1, language 0x0409, UTF-16BE)
+        let records: &[(u16, &str)] = &[
+            (1, family),
+            (2, "Regular"),
+            (4, family),
+            (6, &family.replace(' ', "")),
+        ];
+        let mut name_strings = Vec::new();
+        let mut name_records = Vec::new();
+        for &(name_id, value) in records {
+            let offset = name_strings.len() as u16;
+            for unit in value.encode_utf16() {
+                name_strings.extend_from_slice(&unit.to_be_bytes());
+            }
+            let length = (name_strings.len() as u16) - offset;
+            name_records.push((name_id, length, offset));
+        }
+        let string_offset = (6 + name_records.len() * 12) as u16;
+        let mut name = Vec::new();
+        name.extend_from_slice(&0u16.to_be_bytes()); // format
+        name.extend_from_slice(&(name_records.len() as u16).to_be_bytes());
+        name.extend_from_slice(&string_offset.to_be_bytes());
+        for (name_id, length, offset) in name_records {
+            name.extend_from_slice(&3u16.to_be_bytes()); // platformID
+            name.extend_from_slice(&1u16.to_be_bytes()); // encodingID
+            name.extend_from_slice(&0x0409u16.to_be_bytes()); // languageID
+            name.extend_from_slice(&name_id.to_be_bytes());
+            name.extend_from_slice(&length.to_be_bytes());
+            name.extend_from_slice(&offset.to_be_bytes());
+        }
+        name.extend_from_slice(&name_strings);
+        tables.push((*b"name", name));
+
+        if color {
+            // COLR v0: glyph 1 -> 1 layer (glyph 2, palette entry 0)
+            let mut colr = Vec::new();
+            colr.extend_from_slice(&0u16.to_be_bytes()); // version
+            colr.extend_from_slice(&1u16.to_be_bytes()); // numBaseGlyphRecords
+            colr.extend_from_slice(&14u32.to_be_bytes()); // baseGlyphRecordsOffset
+            colr.extend_from_slice(&20u32.to_be_bytes()); // layerRecordsOffset
+            colr.extend_from_slice(&1u16.to_be_bytes()); // numLayerRecords
+            // BaseGlyphRecord: glyphID=1, firstLayerIndex=0, numLayers=1
+            colr.extend_from_slice(&1u16.to_be_bytes());
+            colr.extend_from_slice(&0u16.to_be_bytes());
+            colr.extend_from_slice(&1u16.to_be_bytes());
+            // LayerRecord: glyphID=2, paletteIndex=0
+            colr.extend_from_slice(&2u16.to_be_bytes());
+            colr.extend_from_slice(&0u16.to_be_bytes());
+            tables.push((*b"COLR", colr));
+
+            // CPAL v0: 1 palette with 1 BGRA color entry (red)
+            let mut cpal = Vec::new();
+            cpal.extend_from_slice(&0u16.to_be_bytes()); // version
+            cpal.extend_from_slice(&1u16.to_be_bytes()); // numPaletteEntries
+            cpal.extend_from_slice(&1u16.to_be_bytes()); // numPalettes
+            cpal.extend_from_slice(&1u16.to_be_bytes()); // numColorRecords
+            cpal.extend_from_slice(&14u32.to_be_bytes()); // colorRecordsArrayOffset
+            cpal.extend_from_slice(&0u16.to_be_bytes()); // colorRecordIndices[0]
+            cpal.extend_from_slice(&[0u8, 0, 255, 255]); // BGRA
+            tables.push((*b"CPAL", cpal));
+        }
+
+        tables.sort_by_key(|(tag, _)| *tag);
+        let num_tables = tables.len() as u16;
+        let entry_selector = num_tables.ilog2() as u16;
+        let search_range = (1u16 << entry_selector) * 16;
+        let range_shift = num_tables * 16 - search_range;
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // sfntVersion
+        out.extend_from_slice(&num_tables.to_be_bytes());
+        out.extend_from_slice(&search_range.to_be_bytes());
+        out.extend_from_slice(&entry_selector.to_be_bytes());
+        out.extend_from_slice(&range_shift.to_be_bytes());
+
+        let mut offset = 12 + usize::from(num_tables) * 16;
+        for (tag, data) in &tables {
+            let length = data.len() as u32;
+            let checksum = data.chunks(4).fold(0u32, |acc, chunk| {
+                let mut bytes = [0u8; 4];
+                bytes[..chunk.len()].copy_from_slice(chunk);
+                acc.wrapping_add(u32::from_be_bytes(bytes))
+            });
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&checksum.to_be_bytes());
+            out.extend_from_slice(&(offset as u32).to_be_bytes());
+            out.extend_from_slice(&length.to_be_bytes());
+            offset += (data.len() + 3) & !3;
+        }
+        for (_, data) in &tables {
+            out.extend_from_slice(data);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn emoji_prefers_known_color_emoji_font_over_monotone_primary_and_fallback() -> Result<()> {
+        let primary_ttf = build_test_ttf(
+            "TestMono",
+            &[
+                'm' as u32, 'a' as u32, '1' as u32,
+                0x274C, // ❌ (emoji presentation by default)
+                0x26A0, // ⚠ (text presentation by default; emoji with VS16)
+            ],
+            false,
+        );
+        let monotone_fallback_ttf = build_test_ttf(
+            "TestMonoFallback",
+            &[
+                'm' as u32, 0x2705, // ✅ (emoji presentation by default)
+            ],
+            false,
+        );
+        let color_emoji_ttf = build_test_ttf(
+            "Noto Color Emoji",
+            &[
+                0x2705, // ✅
+                0x274C, // ❌
+                0x26A0, // ⚠
+                '1' as u32, 0x20E3, // combining enclosing keycap
+            ],
+            true,
+        );
+
+        let system = CosmicTextSystem::new_without_system_fonts("TestMono");
+        system.add_fonts(vec![
+            Cow::Owned(primary_ttf),
+            Cow::Owned(monotone_fallback_ttf),
+            Cow::Owned(color_emoji_ttf),
+        ])?;
+
+        let primary_no_fb = system.font_id(&gpui::font("TestMono"))?;
+        let primary_with_fb = system.font_id(&Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec![
+                "TestMonoFallback".to_string(),
+            ])),
+            ..gpui::font("TestMono")
+        })?;
+
+        for primary in [primary_no_fb, primary_with_fb] {
+            let shape = |text: &str| {
+                system.layout_line(
+                    text,
+                    gpui::px(16.0),
+                    &[FontRun {
+                        font_id: primary,
+                        len: text.len(),
+                    }],
+                )
+            };
+
+            // ❌ is covered in monochrome by primary, but must use Noto Color Emoji.
+            let cross = shape("❌");
+            assert!(
+                cross
+                    .runs
+                    .iter()
+                    .flat_map(|r| &r.glyphs)
+                    .all(|g| g.is_emoji),
+                "❌ should be shaped as a color emoji, got {:?}",
+                cross.runs
+            );
+
+            // ✅ is covered in monochrome by fallback, but must use Noto Color Emoji.
+            let check = shape("✅");
+            assert!(
+                check
+                    .runs
+                    .iter()
+                    .flat_map(|r| &r.glyphs)
+                    .all(|g| g.is_emoji),
+                "✅ should be shaped as a color emoji, got {:?}",
+                check.runs
+            );
+            assert_eq!(
+                cross.width, check.width,
+                "❌ and ✅ should have consistent width from the color emoji font"
+            );
+            assert_eq!(cross.runs[0].font_id, check.runs[0].font_id);
+
+            // ⚠️ (with VS16) must use Noto Color Emoji.
+            let warn_emoji = shape("⚠️");
+            assert!(
+                warn_emoji
+                    .runs
+                    .iter()
+                    .flat_map(|r| &r.glyphs)
+                    .any(|g| g.is_emoji),
+                "⚠️ (with VS16) should be shaped as a color emoji, got {:?}",
+                warn_emoji.runs
+            );
+
+            // ⚠ (without VS16) is text-presentation by default and must stay in primary monochrome.
+            let warn_text = shape("⚠");
+            assert!(
+                warn_text
+                    .runs
+                    .iter()
+                    .flat_map(|r| &r.glyphs)
+                    .all(|g| !g.is_emoji),
+                "⚠ (without VS16) should stay monochrome, got {:?}",
+                warn_text.runs
+            );
+
+            // 1️⃣ (keycap emoji) must use Noto Color Emoji, while plain "1" stays monochrome.
+            let keycap = shape("1️⃣");
+            assert!(
+                keycap
+                    .runs
+                    .iter()
+                    .flat_map(|r| &r.glyphs)
+                    .any(|g| g.is_emoji),
+                "1️⃣ should be shaped as a color emoji, got {:?}",
+                keycap.runs
+            );
+            let digit = shape("1");
+            assert!(
+                digit
+                    .runs
+                    .iter()
+                    .flat_map(|r| &r.glyphs)
+                    .all(|g| !g.is_emoji),
+                "plain '1' should stay monochrome, got {:?}",
+                digit.runs
+            );
+
+            // Mixed text: non-emoji chars after an emoji must return to the primary font,
+            // even when the color emoji font also maps them (e.g. '1' for keycaps).
+            let mixed = shape("a❌1✅1️⃣1");
+            let glyphs: Vec<(usize, bool)> = mixed
+                .runs
+                .iter()
+                .flat_map(|r| r.glyphs.iter().map(|g| (g.index, g.is_emoji)))
+                .collect();
+            assert_eq!(
+                glyphs.first(),
+                Some(&(0, false)),
+                "leading 'a' is monochrome"
+            );
+            assert!(
+                glyphs.iter().any(|&(ix, emoji)| ix == 1 && emoji),
+                "❌ in mixed line is color emoji: {glyphs:?}"
+            );
+            let after_cross = "a❌".len();
+            assert!(
+                glyphs
+                    .iter()
+                    .any(|&(ix, emoji)| ix == after_cross && !emoji),
+                "'1' after ❌ must not stick to color emoji font: {glyphs:?}"
+            );
+            let last_digit = "a❌1✅1️⃣".len();
+            assert!(
+                glyphs.iter().any(|&(ix, emoji)| ix == last_digit && !emoji),
+                "trailing '1' after 1️⃣ must not stick to color emoji font: {glyphs:?}"
+            );
+        }
+
+        // User-configured color emoji fallback takes precedence over system color emoji fonts.
+        let custom_color_ttf = build_test_ttf("CustomColorEmoji", &[0x274C, 0x2194], true);
+        let text_arrow_ttf = build_test_ttf("TestArrowText", &['m' as u32, 0x2194], false);
+        system.add_fonts(vec![
+            Cow::Owned(custom_color_ttf),
+            Cow::Owned(text_arrow_ttf),
+        ])?;
+        let primary_custom_fb = system.font_id(&Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec![
+                "TestMonoFallback".to_string(),
+                "CustomColorEmoji".to_string(),
+                "TestArrowText".to_string(),
+            ])),
+            ..gpui::font("TestMono")
+        })?;
+        let custom_cross = system.layout_line(
+            "❌",
+            gpui::px(16.0),
+            &[FontRun {
+                font_id: primary_custom_fb,
+                len: "❌".len(),
+            }],
+        );
+        let noto_cross = system.layout_line(
+            "❌",
+            gpui::px(16.0),
+            &[FontRun {
+                font_id: primary_no_fb,
+                len: "❌".len(),
+            }],
+        );
+        assert!(custom_cross.runs[0].glyphs[0].is_emoji);
+        assert_ne!(
+            custom_cross.runs[0].font_id, noto_cross.runs[0].font_id,
+            "user-configured color emoji fallback should win over Noto Color Emoji"
+        );
+
+        // Text-presentation symbols skip a user-configured color emoji fallback
+        // and use a monochrome fallback instead, while VS16 selects the color fallback.
+        let arrow_text = system.layout_line(
+            "↔",
+            gpui::px(16.0),
+            &[FontRun {
+                font_id: primary_custom_fb,
+                len: "↔".len(),
+            }],
+        );
+        assert!(
+            arrow_text
+                .runs
+                .iter()
+                .flat_map(|r| &r.glyphs)
+                .all(|g| !g.is_emoji),
+            "↔ without VS16 should skip CustomColorEmoji and stay monochrome, got {:?}",
+            arrow_text.runs
+        );
+        let arrow_emoji = system.layout_line(
+            "↔️",
+            gpui::px(16.0),
+            &[FontRun {
+                font_id: primary_custom_fb,
+                len: "↔️".len(),
+            }],
+        );
+        assert!(
+            arrow_emoji
+                .runs
+                .iter()
+                .flat_map(|r| &r.glyphs)
+                .any(|g| g.is_emoji),
+            "↔️ with VS16 should use CustomColorEmoji, got {:?}",
+            arrow_emoji.runs
+        );
+
+        // `fallback_font` also prefers the color emoji font over a monotone fallback.
+        let fallback_cross = system
+            .fallback_font(primary_with_fb, '✅', &[])
+            .context("expected fallback font for ✅")?;
+        assert_eq!(fallback_cross, noto_cross.runs[0].font_id);
+        let fallback_excluded = system
+            .fallback_font(primary_with_fb, '✅', &[fallback_cross])
+            .context("expected monotone fallback when color emoji font is excluded")?;
+        assert_ne!(fallback_excluded, fallback_cross);
+
+        Ok(())
+    }
+
+    #[test]
+    fn adding_color_emoji_font_invalidates_emoji_cache() -> Result<()> {
+        let primary_ttf = build_test_ttf("TestMono", &['m' as u32, 0x274C], false);
+        let system = CosmicTextSystem::new_without_system_fonts("TestMono");
+        system.add_fonts(vec![Cow::Owned(primary_ttf)])?;
+        let primary = system.font_id(&gpui::font("TestMono"))?;
+
+        // Before any color emoji font is loaded, ❌ falls back to primary monochrome.
+        let before = system.layout_line(
+            "❌",
+            gpui::px(16.0),
+            &[FontRun {
+                font_id: primary,
+                len: "❌".len(),
+            }],
+        );
+        assert!(!before.runs[0].glyphs[0].is_emoji);
+
+        // After adding a known color emoji font, ❌ is shaped in color.
+        let emoji_ttf = build_test_ttf("Noto Color Emoji", &[0x274C], true);
+        system.add_fonts(vec![Cow::Owned(emoji_ttf)])?;
+        let after = system.layout_line(
+            "❌",
+            gpui::px(16.0),
+            &[FontRun {
+                font_id: primary,
+                len: "❌".len(),
+            }],
+        );
+        assert!(after.runs[0].glyphs[0].is_emoji);
+        Ok(())
+    }
+
+    #[test]
+    fn is_emoji_grapheme_distinguishes_emoji_and_text_presentation() {
+        for emoji in [
+            "✅",
+            "❌",
+            "🚀",
+            "⚠️",
+            "❤️",
+            "✔️",
+            "☀️",
+            "❄️",
+            "©️",
+            "1️⃣",
+            "🇺🇸",
+            "👍🏽",
+            "👩‍❤️‍👩",
+            "👩‍❤‍👩",
+            "✅\u{fe0f}",
+        ] {
+            assert!(is_emoji_grapheme(emoji), "{emoji:?} should be emoji");
+        }
+
+        for text in [
+            "a",
+            "1",
+            "⚠",
+            "❤",
+            "©",
+            "™",
+            "↔",
+            "ℹ",
+            "✅\u{fe0e}",
+            "⚠\u{fe0e}",
+            "a\u{fe0f}",
+            "\u{fe0f}",
+            "字",
+        ] {
+            assert!(!is_emoji_grapheme(text), "{text:?} should not be emoji");
+        }
     }
 }

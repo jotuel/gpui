@@ -31,6 +31,7 @@ gpui.workspace = true
 anyhow.workspace = true
 bytemuck.workspace = true
 cosmic-text = { version = "0.19.0", features = ["peniko"] }
+emojis.workspace = true
 etagere.workspace = true
 itertools.workspace = true
 log.workspace = true

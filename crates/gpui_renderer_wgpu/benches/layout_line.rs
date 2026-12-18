@@ -70,6 +70,9 @@ fn bench_layout_line(c: &mut Criterion) {
         "fast-path corpus must contain no separator"
     );
 
+    let text_emoji_table =
+        "| ✅ | ❌ | ⚠️ | ⚠ | ❤️ | 1️⃣ | 🚀 | White heavy check & cross mark | ".repeat(32);
+
     let runs_no_fallback = vec![FontRun {
         len: text.len(),
         font_id: font_id_no_fallback,
@@ -81,6 +84,20 @@ fn bench_layout_line(c: &mut Criterion) {
     let runs_mixed_direction = vec![FontRun {
         len: text_mixed_direction.len(),
         font_id: font_id_no_fallback,
+    }];
+    let runs_emoji_table = vec![FontRun {
+        len: text_emoji_table.len(),
+        font_id: font_id_with_fallback,
+    }];
+
+    let system_with_system_fonts = CosmicTextSystem::new("Lilex");
+    system_with_system_fonts
+        .add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(IBM_PLEX)])
+        .unwrap();
+    let system_font_id = system_with_system_fonts.font_id(&font("Lilex")).unwrap();
+    let runs_emoji_system = vec![FontRun {
+        len: text_emoji_table.len(),
+        font_id: system_font_id,
     }];
 
     let mut group = c.benchmark_group("layout_line");
@@ -95,6 +112,16 @@ fn bench_layout_line(c: &mut Criterion) {
 
     group.bench_function("mixed_direction_paragraphs", |b| {
         b.iter(|| system.layout_line(&text_mixed_direction, px(14.0), &runs_mixed_direction))
+    });
+
+    group.bench_function("with_emoji_table_bundled", |b| {
+        b.iter(|| system.layout_line(&text_emoji_table, px(14.0), &runs_emoji_table))
+    });
+
+    group.bench_function("with_emoji_table_system", |b| {
+        b.iter(|| {
+            system_with_system_fonts.layout_line(&text_emoji_table, px(14.0), &runs_emoji_system)
+        })
     });
 
     group.finish();
